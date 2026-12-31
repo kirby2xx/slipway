@@ -32,4 +32,4 @@ Linux: `./build.sh`, then `./package.sh`. Windows: `cargo build --release`. Test
 Check a build on Windows: set `SLIPWAY_DATA` to an empty folder, run `Slipway.exe --selftest`, then read `slipway.log` in that folder.
 
 ## Release
-Raise the version in `Cargo.toml`, commit, and push a tag such as `v0.1.1`. The workflow builds, self-tests on Windows and publishes the installer.
+Raise the version in `Cargo.toml`, commit and push. Then publish a release on GitHub with a tag such as `v0.1.1`. The workflow builds, self-tests on Windows and adds the installer to it, which takes about four minutes.

@@ -24,5 +24,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with: { name: Slipway-Setup, path: dist/Slipway-Setup.exe }
       - if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release create "$GITHUB_REF_NAME" dist/Slipway-Setup.exe --title "Slipway $GITHUB_REF_NAME" --generate-notes
+        run: |
+          # Works whether the release was published on the website first or only a tag was pushed.
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "Slipway $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" dist/Slipway-Setup.exe --clobber
         env: { GH_TOKEN: '${{ github.token }}' }
