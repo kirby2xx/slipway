@@ -148,7 +148,7 @@ mod tests {
         eprintln!("per check {:?}", t.elapsed() / 2000);
         let yt = b.page_script("https://www.youtube.com/watch?v=abc").unwrap();
         assert!(yt.len() > 2000, "youtube scriptlets missing: {}", yt.len());
-        fs::write("/tmp/yt.js", yt).unwrap();
+        fs::write(std::env::temp_dir().join("yt.js"), yt).unwrap();
         // Cookie banners go only when the setting is on.
         let off = Blocker::load(Path::new("/nonexistent"), Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/lists")), "", false);
         let banner = |b: &Blocker| b.generic_css("https://news.com/", &["cookie-banner".into(), "cookie-consent".into()], &["onetrust-consent-sdk".into(), "onetrust-banner-sdk".into(), "cookie-banner".into()]).len();
