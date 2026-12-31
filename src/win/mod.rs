@@ -997,10 +997,26 @@ impl App {
         }
         pass(&mut done, "tracker blocked", blocked > 0);
         let shown = has(&done, "probed") && unsafe { IsWindowVisible(self.pop).as_bool() }; pass(&mut done, "menu shown", shown);
+        if shown && !has(&done, "ext added") {
+            done.push("ext added");
+            let d = sys::data_dir().join("testext");
+            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::write(d.join("manifest.json"), r#"{"manifest_version":3,"name":"Self-test","version":"1","action":{"default_popup":"p.html"}}"#);
+            let _ = std::fs::write(d.join("p.html"), "<!doctype html><body style='margin:0;width:222px;height:111px'>hi");
+            self.add_extension(Src::Chrome, 0, d);
+        }
+        let ext = self.exts.first().and_then(|e| e["id"].as_str()).map(String::from);
+        pass(&mut done, "extension button", ext.is_some());
+        if let (Some(ext), false) = (ext, has(&done, "ext opened")) { done.push("ext opened"); self.open_extension(&ext, Some(600.0), None); }
+        let mut r = RECT::default();
+        unsafe { let _ = GetClientRect(self.xpop, &mut r); }
+        let fits = unsafe { IsWindowVisible(self.xpop).as_bool() } && (r.right as f64 - 222.0 * self.scale()).abs() < 3.0 && (r.bottom as f64 - 111.0 * self.scale()).abs() < 3.0;
+        pass(&mut done, "extension window", fits);
         pass(&mut done, "encryption", sys::seal(b"abc").and_then(|x| sys::unseal(&x)).as_deref() == Some("abc"));
-        const ALL: [&str; 9] = ["toolbar", "popups", "blocker loaded", "own pages", "web page", "tracking tag removed", "tracker blocked", "menu shown", "encryption"];
+        const ALL: [&str; 11] = ["toolbar", "popups", "blocker loaded", "own pages", "web page", "tracking tag removed", "tracker blocked", "menu shown", "extension button", "extension window", "encryption"];
         let ok = ALL.iter().all(|s| done.contains(s));
-        if ok || self.ticks > 60 {
+        if ok || self.ticks > 90 {
+            if !ok { sys::log(&format!("selftest state: title {title:?}, url {:?}, blocked {blocked}, extension window {}x{}", self.cur().map(|t| t.url.clone()), r.right, r.bottom)) }
             for s in ALL.iter().filter(|s| !done.contains(*s)) { sys::log(&format!("selftest FAILED: {s}")) }
             sys::log(if ok { "selftest passed" } else { "selftest failed" });
             std::process::exit(!ok as i32)
