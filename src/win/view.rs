@@ -9,7 +9,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind { Chrome, Popup, Tab, Panel }
+pub enum Kind { Chrome, Popup, Tab, Panel,
+    /// The little window an extension opens from its toolbar button.
+    Ext }
 
 pub struct Shared {
     pub id: i64,
@@ -22,10 +24,14 @@ pub struct Shared {
     pub allow_internal: Cell<bool>,
     scripts: RefCell<Vec<String>>,
     gen: Cell<u32>,
+    /// Sites that only work without https, remembered until Slipway closes.
+    /// The page load in progress. Loads we cancelled never count.
+    nav: Cell<u64>,
+    pub http_ok: RefCell<std::collections::HashSet<String>>,
 }
 impl Shared {
     pub fn new(id: i64, kind: Kind) -> Rc<Shared> {
-        Rc::new(Shared { id, kind, doc: Default::default(), blocked: Cell::new(0), shields: Cell::new(true), allow_internal: Cell::new(false), scripts: Default::default(), gen: Cell::new(0) })
+        Rc::new(Shared { id, kind, doc: Default::default(), blocked: Cell::new(0), shields: Cell::new(true), allow_internal: Cell::new(false), scripts: Default::default(), gen: Cell::new(0), nav: Cell::new(0), http_ok: Default::default() })
     }
 }
 
@@ -37,6 +43,9 @@ impl View {
     pub fn go(&self, url: &str) -> bool { unsafe { self.wv.Navigate(&HSTRING::from(url)).map_err(|e| sys::log(&format!("navigate: {e}"))).is_ok() } }
     pub fn post(&self, v: &serde_json::Value) { unsafe { let _ = self.wv.PostWebMessageAsJson(&HSTRING::from(v.to_string())); } }
     pub fn eval(&self, js: &str) { unsafe { let _ = self.wv.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())))); } }
+    pub fn ask(&self, js: &str, f: impl FnOnce(String) + 'static) {
+        unsafe { let _ = self.wv.ExecuteScript(&HSTRING::from(js), &ExecuteScriptCompletedHandler::create(Box::new(move |_, r| { f(r); Ok(()) }))); }
+    }
     /// Runs with the rights of a real click, which pop-out video needs.
     pub fn eval_as_user(&self, js: &str) {
         let p = serde_json::json!({"expression": js, "userGesture": true, "awaitPromise": false}).to_string();
@@ -97,10 +106,10 @@ fn key_command(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static s
 unsafe fn wire(ctl: &ICoreWebView2Controller, wv: &ICoreWebView2, s: &Rc<Shared>) -> Result<()> {
     let id = s.id;
     let kind = s.kind;
-    let web = matches!(kind, Kind::Tab | Kind::Panel);
+    let web = matches!(kind, Kind::Tab | Kind::Panel | Kind::Ext);
     let mut tok = 0i64;
     let set = wv.Settings()?;
-    set.SetIsStatusBarEnabled(web)?;
+    set.SetIsStatusBarEnabled(web && kind != Kind::Ext)?;
     set.SetAreDevToolsEnabled(web)?;
     set.SetIsZoomControlEnabled(web)?;
     set.SetAreHostObjectsAllowed(false)?;
@@ -119,6 +128,7 @@ unsafe fn wire(ctl: &ICoreWebView2Controller, wv: &ICoreWebView2, s: &Rc<Shared>
         a.KeyEventKind(&mut k)?;
         a.VirtualKey(&mut vk)?;
         if k != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && k != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN { return Ok(()) }
+        if kind == Kind::Ext && vk == VK_ESCAPE.0 as u32 { push(Ev::CloseSelf(kind, id)); return Ok(()) }
         let down = |v: VIRTUAL_KEY| GetKeyState(v.0 as i32) < 0;
         if let Some(c) = key_command(vk, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU)) {
             a.SetHandled(true)?;
@@ -147,8 +157,8 @@ unsafe fn wire(ctl: &ICoreWebView2Controller, wv: &ICoreWebView2, s: &Rc<Shared>
     if !web { return Ok(()) }
 
     let nop = || AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
-    wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(include_str!("../../ui/content.js")), &nop())?;
-    if CFG.with(|c| c.borrow()["gpc"] == true) {
+    if kind != Kind::Ext { wv.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(include_str!("../../ui/content.js")), &nop())?; }
+    if kind != Kind::Ext && CFG.with(|c| c.borrow()["gpc"] == true) {
         wv.AddScriptToExecuteOnDocumentCreated(windows::core::w!("try{Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:()=>true,configurable:true})}catch(e){}"), &nop())?;
     }
 
@@ -162,28 +172,41 @@ unsafe fn wire(ctl: &ICoreWebView2Controller, wv: &ICoreWebView2, s: &Rc<Shared>
             // Web pages may not open Slipway's own pages.
             let from_us = omni::is_internal(&sh.doc.borrow()) || nk != COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
             if !sh.allow_internal.replace(false) && !from_us { return a.SetCancel(true) }
-        } else if CFG.with(|c| c.borrow()["stripTracking"] == true) && nk == COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT {
+        } else if kind != Kind::Ext && nk == COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT {
+            let on = |k: &str| CFG.with(|c| c.borrow()[k] == true);
             // Leave form posts alone: restarting one would lose what was typed.
             let mut has_body = BOOL(1);
             if let Ok(h) = a.RequestHeaders() { let _ = h.Contains(windows::core::w!("Content-Type"), &mut has_body); }
-            if !has_body.as_bool() && !getb(|p| a.IsRedirected(p)) {
-                if let Some(clean) = omni::strip_tracking(&url) {
+            if !has_body.as_bool() {
+                let h = omni::host(&url);
+                let shields = on("shields") && !with_store(|s| s.flag(slipway_core::store::Flag::ShieldsOff, &h));
+                let mut to = url.clone();
+                if on("debounce") && shields { if let Some(t) = super::BOUNCE.with(|b| b.borrow().target(&to)) { to = t } }
+                if on("stripTracking") { if let Some(t) = omni::strip_tracking(&to) { to = t } }
+                let mut upgraded = false;
+                if on("httpsUpgrade") && !sh.http_ok.borrow().contains(&omni::host(&to)) { if let Some(t) = omni::upgrade(&to) { to = t; upgraded = true } }
+                if to != url {
                     a.SetCancel(true)?;
-                    push(Ev::Go(kind, id, clean));
+                    push(Ev::Go(kind, id, to, upgraded));
                     return Ok(());
                 }
             }
         }
+        let mut nav = 0u64;
+        let _ = a.NavigationId(&mut nav);
+        sh.nav.set(nav);
         sh.blocked.set(0);
         let host = omni::host(&url);
-        sh.shields.set(CFG.with(|c| c.borrow()["shields"] == true) && !with_store(|s| s.flag(slipway_core::store::Flag::ShieldsOff, &host)));
+        sh.shields.set(kind != Kind::Ext && CFG.with(|c| c.borrow()["shields"] == true) && !with_store(|s| s.flag(slipway_core::store::Flag::ShieldsOff, &host)));
         *sh.doc.borrow_mut() = url.clone();
         // Swap in the blocking scripts for the page we're about to show.
         let gen = sh.gen.get() + 1;
         sh.gen.set(gen);
         for old in sh.scripts.borrow_mut().drain(..) { let _ = w2.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old)); }
-        if sh.shields.get() && url.starts_with("http") && !omni::is_internal(&url) {
-            if let Some(js) = with_blocker(|b| b.page_script(&url)).flatten() {
+        let real_page = sh.shields.get() && url.starts_with("http") && !omni::is_internal(&url);
+        if real_page {
+            let farble = CFG.with(|c| c.borrow()["fingerprint"] == true).then(|| format!("try{{{}({})}}catch(e){{}}", include_str!("../../ui/farble.js").trim(), super::SEED.with(|s| *s)));
+            for js in [farble, with_blocker(|b| b.page_script(&url)).flatten()].into_iter().flatten() {
                 let (s2, w3) = (sh.clone(), w2.clone());
                 let _ = w2.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(js), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, sid| {
                     if s2.gen.get() == gen { s2.scripts.borrow_mut().push(sid) } else { let _ = w3.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(sid)); }
@@ -206,9 +229,12 @@ unsafe fn wire(ctl: &ICoreWebView2Controller, wv: &ICoreWebView2, s: &Rc<Shared>
     let sh = s.clone();
     wv.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(move |w, a| {
         let mut st = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+        let mut nav = 0u64;
+        if let Some(a) = &a { let _ = a.NavigationId(&mut nav); }
+        if nav != sh.nav.get() { return Ok(()) }
         let ok = a.is_some_and(|a| { let _ = a.WebErrorStatus(&mut st); getb(|p| a.IsSuccess(p)) });
         if let Some(w) = w { *sh.doc.borrow_mut() = gets(|p| w.Source(p)); }
-        let unreachable = matches!(st, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE);
+        let unreachable = matches!(st, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT | COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE | COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN);
         push(Ev::NavDone(kind, id, ok, unreachable));
         Ok(())
     })), &mut tok)?;
@@ -218,7 +244,7 @@ unsafe fn wire(ctl: &ICoreWebView2Controller, wv: &ICoreWebView2, s: &Rc<Shared>
         let Some(a) = a else { return Ok(()) };
         let url = gets(|p| a.Uri(p));
         a.SetHandled(true)?;
-        let pushy = !getb(|p| a.IsUserInitiated(p));
+        let pushy = kind != Kind::Ext && !getb(|p| a.IsUserInitiated(p));
         let ad = sh.shields.get() && with_blocker(|b| !matches!(b.check(&url, &sh.doc.borrow(), "other"), Verdict::Allow)).unwrap_or(false);
         if (pushy && !omni::is_internal(&sh.doc.borrow())) || ad || omni::is_internal(&url) && !omni::is_internal(&sh.doc.borrow()) {
             sh.blocked.set(sh.blocked.get() + 1);
@@ -317,6 +343,7 @@ unsafe fn on_request(s: &Rc<Shared>, a: &ICoreWebView2WebResourceRequestedEventA
         return if ours || omni::is_internal(&doc) { serve(a, &url[omni::INTERNAL.len()..]) } else { respond(a, 403, "", &[]) };
     }
     if ours { return respond(a, 403, "", &[]) }
+    if s.kind == Kind::Ext { return Ok(()) }
     if omni::is_internal(&doc) || !url.starts_with("http") && !url.starts_with("ws") { return Ok(()) }
     if main {
         if CFG.with(|c| c.borrow()["gpc"] == true) { let _ = req.Headers()?.SetHeader(windows::core::w!("Sec-GPC"), windows::core::w!("1")); }
@@ -376,6 +403,16 @@ unsafe fn serve(a: &ICoreWebView2WebResourceRequestedEventArgs, path: &str) -> R
             let host = query.strip_prefix("h=").map(|h| omni::percent_decode(h)).unwrap_or_default();
             match super::icon(&host) {
                 Some(png) => respond(a, 200, "Content-Type: image/png\r\nCache-Control: max-age=600", &png),
+                None => respond(a, 404, "Cache-Control: no-store", &[]),
+            }
+        }
+        "exticon" => {
+            let ext = query.strip_prefix("id=").unwrap_or("");
+            match with_store(|s| s.get(&format!("ext:{ext}"))).and_then(|d| slipway_core::import::extension_icon(std::path::Path::new(&d))) {
+                Some(b) => {
+                    let mime = if b.starts_with(b"\x89PNG") { "image/png" } else if b.starts_with(b"\xff\xd8") { "image/jpeg" } else { "image/svg+xml" };
+                    respond(a, 200, &format!("Content-Type: {mime}\r\n{CSP}"), &b)
+                }
                 None => respond(a, 404, "Cache-Control: no-store", &[]),
             }
         }

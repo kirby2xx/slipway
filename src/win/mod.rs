@@ -4,7 +4,7 @@ mod sys;
 mod view;
 
 use serde_json::{json, Value};
-use slipway_core::{blocker::Blocker, import, omni, store::{Flag, Store, BAR}};
+use slipway_core::{blocker::Blocker, debounce::Debounce, import, omni, store::{Flag, Store, BAR}};
 use std::{cell::{Cell, RefCell}, collections::{HashMap, VecDeque}, path::{Path, PathBuf}, rc::Rc, sync::{atomic::{AtomicIsize, Ordering}, Mutex}, time::{Duration, Instant}};
 use view::{create, getb, gets, Kind, Shared, View};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -27,13 +27,16 @@ pub enum Ev {
     PageFull(i64, bool),
     Msg(Kind, i64, String, String),
     Key(&'static str),
-    Go(Kind, i64, String),
+    Go(Kind, i64, String, bool),
     OpenBehind(i64, String),
     Download(ICoreWebView2DownloadOperation, String),
     Slept(i64, bool),
     Reply(Src, i64, Value),
     EngineDied,
-    PopupLost,
+    PopupLost(isize),
+    Exts(Vec<Value>),
+    ExtsStale,
+    ExtSize(i64, String),
     Moving,
     Layout,
     Tick,
@@ -61,6 +64,9 @@ const WM_PUMP: u32 = WM_APP + 1;
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static BGQ: Mutex<VecDeque<Bg>> = Mutex::new(VecDeque::new());
 thread_local! {
+    pub static BOUNCE: RefCell<Debounce> = Default::default();
+    /// Changes every start, so fingerprint noise can't be matched up over time.
+    pub static SEED: u32 = { use std::hash::{BuildHasher, Hasher}; std::collections::hash_map::RandomState::new().build_hasher().finish() as u32 };
     static Q: RefCell<VecDeque<Ev>> = Default::default();
     static APP: RefCell<Option<App>> = Default::default();
     static STORE: RefCell<Option<Store>> = Default::default();
@@ -137,12 +143,20 @@ struct App {
     copied: Option<(u32, Instant)>,
     csv: Option<PathBuf>,
     update: Option<(String, PathBuf)>,
+    checking: bool,
+    update_msg: String,
     downloads: Vec<ICoreWebView2DownloadOperation>,
     placement: Option<WINDOWPLACEMENT>,
     page_full: bool,
     chrome_ready: bool,
+    xpop: HWND,
+    exts: Vec<Value>,
+    ext_win: Option<ExtWin>,
+    ext_closed: (String, Instant),
     test: Option<Vec<&'static str>>,
 }
+/// An extension's open window.
+struct ExtWin { id: i64, ext: String, url: String, x: i32, y: i32, view: Option<View> }
 struct PopState { kind: String, x: i32, y: i32, right: bool, activate: bool }
 
 impl App {
@@ -438,6 +452,8 @@ impl App {
             "tabmenu" => { let id = d["id"].as_i64()?; json!({"id": id, "muted": self.tab(id)?.muted}) }
             "markmenu" => d.clone(),
             "panels" => { let open = self.panel.is_some(); let web = self.cur().map(|t| t.url.clone()).filter(|u| u.starts_with("http") && !omni::is_internal(u)); json!({"panels": self.cfg("panels"), "open": open, "web": web}) }
+            "update" => { if self.update.is_none() && !self.checking { self.checking = true; net::check_update(None) } self.update_state() }
+            "exts" => json!({"items": self.exts, "hidden": self.cfg("extHidden"), "x": d["x"], "y": d["y"]}),
             "perf" => {
                 self.last_ram = sys::memory_mb(&self.pids());
                 let asleep = self.tabs.iter().filter(|t| t.asleep || t.view.is_none()).count();
@@ -446,6 +462,7 @@ impl App {
             _ => return None,
         })
     }
+    fn update_state(&self) -> Value { json!({"version": net::VERSION, "ready": self.update.as_ref().map(|u| &u.0), "checking": self.checking, "msg": self.update_msg}) }
     fn pids(&self) -> Vec<u32> {
         let mut v = vec![std::process::id()];
         ENV.with(|e| unsafe {
@@ -483,7 +500,7 @@ impl App {
             "logins": t.logins, "marked": t.marked,
         })).collect();
         let max = unsafe { IsZoomed(self.hwnd).as_bool() };
-        self.tell(Src::Chrome, &json!({"t": "state", "tabs": tabs, "max": max, "private": self.private, "gaming": self.gaming, "update": self.update.as_ref().map(|u| &u.0)}));
+        self.tell(Src::Chrome, &json!({"t": "state", "tabs": tabs, "max": max, "private": self.private, "gaming": self.gaming, "exts": self.exts, "update": self.update.as_ref().map(|u| &u.0)}));
         if let Some(t) = self.cur() {
             let title = if t.title.is_empty() { "Slipway".to_string() } else { format!("{} - Slipway", t.title) };
             unsafe { let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title)); }
@@ -527,7 +544,7 @@ impl App {
                 if src == Src::Popup { self.popup_ready = true }
                 if src == Src::Chrome { self.chrome_ready = true; self.push_state(); }
                 self.tell(src, &set);
-                if src == Src::Chrome { self.marks_changed(); if self.cur().is_some_and(|t| t.url.ends_with("/newtab")) { self.focus_address(true) } }
+                if src == Src::Chrome { self.load_exts(); self.marks_changed(); if self.cur().is_some_and(|t| t.url.ends_with("/newtab")) { self.focus_address(true) } }
             }
             "frame" => {
                 if let Some(c) = u32::from_str_radix(s("color").trim_start_matches('#'), 16).ok() {
@@ -535,7 +552,7 @@ impl App {
                     let dark = m["dark"] == true;
                     FRAME.set((bgr, dark));
                     unsafe {
-                        for w in [self.hwnd, self.pop] { style_window(w) }
+                        for w in [self.hwnd, self.pop, self.xpop] { style_window(w) }
                         let _ = InvalidateRect(Some(self.hwnd), None, true);
                         if let Some(p) = self.chrome.as_ref().and_then(|c| c.wv.cast::<ICoreWebView2_13>().ok()).and_then(|w| w.Profile().ok()) {
                             let _ = p.SetPreferredColorScheme(if dark { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK } else { COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT });
@@ -643,7 +660,7 @@ impl App {
                 let k = s("k");
                 with_store(|st| st.set_setting(&k, m["v"].clone()));
                 self.settings_changed();
-                if k == "customRules" { load_blocker() }
+                if k == "customRules" || k == "hideBanners" { load_blocker() }
                 if k == "gameMode" && m["v"] == false && !self.game_manual { self.game(false) }
             }
             "game" => { self.game_manual = m["on"] == true; self.game(self.game_manual) }
@@ -693,6 +710,11 @@ impl App {
             "q.braveext" => { let v = import::valid_profile(&brave(), &s("profile")).map(|p| import::extensions(&p)).unwrap_or_default(); self.reply(src, id, json!({"items": v})) }
             "q.extensions" => self.list_extensions(src, id),
             "clear" => self.clear(src, id),
+            "update.again" => {
+                let d = self.popup_data("update", &json!({})).unwrap_or_default();
+                if let Some(p) = &mut self.pop_state { p.kind = "update".into(); }
+                self.tell(Src::Popup, &json!({"t": "popup", "kind": "update", "data": d, "focus": true}));
+            }
             "update.check" => net::check_update(Some((src, id))),
             "update.install" => if let Some((_, p)) = &self.update {
                 sys::open_shell(&p.to_string_lossy(), "/S /RELAUNCH");
@@ -715,6 +737,7 @@ impl App {
                 std::thread::spawn(move || post_bg(match import::copy_extension(&from, &to) { Ok(()) => Bg::AddExt(src, id, to), Err(e) => Bg::Reply(src, id, json!({"err": e.to_string()})) }));
             }
             "ext.load" => sys::pick(sys::Pick::Folder, hwnd, src, id),
+            "ext.open" => self.open_extension(&s("ext"), m["x"].as_f64(), m["y"].as_f64()),
             "ext.enable" | "ext.remove" => self.change_extension(s("ext"), (m["c"] == "ext.enable").then_some(m["on"] == true)),
             other => sys::log(&format!("unknown request {other}")),
         }
@@ -802,6 +825,7 @@ impl App {
                 _ => json!({"err": "The engine wouldn't load it."}),
             };
             push(Ev::Reply(src, id, v));
+            push(Ev::ExtsStale);
             Ok(())
         }))) };
         if let Err(e) = r { self.reply(src, id, json!({"err": e.message()})) }
@@ -817,25 +841,69 @@ impl App {
             })));
         }
     }
-    fn list_extensions(&mut self, src: Src, id: i64) {
-        self.each_extension(move |l| {
-            let items: Vec<Value> = l.iter().filter_map(|x| unsafe {
+    /// Refreshes the toolbar's extension buttons.
+    fn load_exts(&self) { if !self.private { self.each_extension(|l| push(Ev::Exts(Self::describe(&l)))) } }
+    fn list_extensions(&mut self, src: Src, id: i64) { self.each_extension(move |l| push(Ev::Reply(src, id, json!({"items": Self::describe(&l)})))) }
+    fn describe(l: &[ICoreWebView2BrowserExtension]) -> Vec<Value> { l.iter().filter_map(|x| unsafe {
                 let ext = gets(|p| x.Id(p));
                 let dir = with_store(|s| s.get(&format!("ext:{ext}")))?; // Skips the engine's own built-in parts.
                 let m: Value = std::fs::read_to_string(Path::new(&dir).join("manifest.json")).ok().and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
-                let popup = m["action"]["default_popup"].as_str().or(m["options_ui"]["page"].as_str()).or(m["options_page"].as_str()).map(|p| format!("chrome-extension://{ext}/{}", p.trim_start_matches('/')));
-                Some(json!({"id": ext, "name": gets(|p| x.Name(p)), "enabled": getb(|p| x.IsEnabled(p)), "popup": popup}))
-            }).collect();
-            push(Ev::Reply(src, id, json!({"items": items})));
-        });
+                let page = import::extension_page(&m);
+                let small = page.as_ref().is_some_and(|p| p.1);
+                let popup = page.map(|p| format!("chrome-extension://{ext}/{}", p.0));
+                Some(json!({"id": ext, "name": gets(|p| x.Name(p)), "enabled": getb(|p| x.IsEnabled(p)), "popup": popup, "small": small}))
+            }).collect()
+    }
+    /// Opens an extension's popup under its button. One with only an options page gets a tab instead.
+    fn open_extension(&mut self, ext: &str, x: Option<f64>, y: Option<f64>) {
+        let Some(e) = self.exts.iter().find(|e| e["id"] == ext && e["enabled"] == true) else { return };
+        let Some(url) = e["popup"].as_str().map(String::from) else { return };
+        if e["small"] != true { let a = self.active; self.open(&url, true, Some(a)); return }
+        // A second click on the same button closes it.
+        if self.ext_closed.0 == ext && self.ext_closed.1.elapsed() < Duration::from_millis(250) { return }
+        self.close_extension();
+        let s = self.scale();
+        let mut r = RECT::default();
+        unsafe { let _ = GetClientRect(self.hwnd, &mut r); }
+        let bar = if self.cfg("density") == "compact" { 74.0 } else { 86.0 };
+        let mut p = POINT { x: x.map(|x| (x * s) as i32).unwrap_or(r.right - (60.0 * s) as i32), y: (y.unwrap_or(bar) * s) as i32 + self.top() };
+        unsafe { let _ = ClientToScreen(self.hwnd, &mut p); }
+        self.next += 1;
+        let id = self.next;
+        self.ext_win = Some(ExtWin { id, ext: ext.into(), url, x: p.x, y: p.y, view: None });
+        create(Shared::new(id, Kind::Ext), false, self.xpop);
+    }
+    fn close_extension(&mut self) {
+        if let Some(w) = self.ext_win.take() {
+            self.ext_closed = (w.ext, Instant::now());
+            unsafe { let _ = ShowWindow(self.xpop, SW_HIDE); }
+        }
+    }
+    fn size_extension(&self, w: f64, h: f64) {
+        let Some(x) = &self.ext_win else { return };
+        let s = self.scale();
+        let (w, h) = ((w.clamp(120.0, 800.0) * s).ceil() as i32, (h.clamp(40.0, 600.0) * s).ceil() as i32);
+        unsafe {
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x: x.x, y: x.y }, MONITOR_DEFAULTTONEAREST), &mut mi);
+            let m = mi.rcWork;
+            let (l, t) = ((x.x - w).min(m.right - w).max(m.left), x.y.min(m.bottom - h).max(m.top));
+            let _ = SetWindowPos(self.xpop, Some(HWND_TOP), l, t, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if let Some(v) = &x.view { let _ = v.ctl.SetBounds(RECT { left: 0, top: 0, right: w, bottom: h }); }
+        }
+    }
+    fn measure_extension(&self) {
+        let Some(ExtWin { id, view: Some(v), .. }) = &self.ext_win else { return };
+        let id = *id;
+        v.ask(include_str!("../../ui/measure.js").trim(), move |r| push(Ev::ExtSize(id, r)));
     }
     fn change_extension(&mut self, ext: String, enable: Option<bool>) {
         self.each_extension(move |l| for x in l { unsafe {
             if gets(|p| x.Id(p)) != ext { continue }
             match enable {
-                Some(on) => { let _ = x.Enable(on, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| Ok(())))); }
+                Some(on) => { let _ = x.Enable(on, &BrowserExtensionEnableCompletedHandler::create(Box::new(|_| { push(Ev::ExtsStale); Ok(()) }))); }
                 None => {
-                    let _ = x.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| Ok(()))));
+                    let _ = x.Remove(&BrowserExtensionRemoveCompletedHandler::create(Box::new(|_| { push(Ev::ExtsStale); Ok(()) })));
                     let key = format!("ext:{ext}");
                     // Only delete copies we made, never a folder of yours.
                     if let Some(d) = with_store(|s| s.get(&key)).map(PathBuf::from).filter(|d| d.starts_with(sys::data_dir().join("extensions"))) { let _ = std::fs::remove_dir_all(d); }
@@ -874,11 +942,12 @@ impl App {
         let n = self.ticks;
         if self.test.is_some() { self.selftest() }
         if self.save_session { self.save_tabs() }
+        self.measure_extension(); // Extensions often fill in their window after it opens.
         if self.offer.as_ref().is_some_and(|o| !o.shown && o.at.elapsed() > Duration::from_millis(2500)) { self.offer_save() }
         if self.offer.as_ref().is_some_and(|o| o.at.elapsed() > Duration::from_secs(180)) && !self.popup_is("save") { self.offer = None }
         if let Some((m, _)) = self.copied.filter(|c| c.1.elapsed() > Duration::from_secs(45)) { sys::clear_secret(self.hwnd, m); self.copied = None }
         if n % 3 == 0 && !self.game_manual && self.on("gameMode") {
-            let ours = unsafe { let f = GetForegroundWindow(); f == self.hwnd || f == self.pop };
+            let ours = unsafe { let f = GetForegroundWindow(); f == self.hwnd || f == self.pop || f == self.xpop };
             self.game(!ours && !FULL.get() && sys::game_running());
         }
         if n % 5 == 0 {
@@ -948,6 +1017,14 @@ impl App {
             }
             Ev::Created(Kind::Chrome, _, Ok(v)) => { v.go(&format!("{}chrome", omni::INTERNAL)); self.chrome = Some(v); self.layout() }
             Ev::Created(Kind::Popup, _, Ok(v)) => { unsafe { let _ = v.ctl.SetIsVisible(true); } v.go(&format!("{}popup", omni::INTERNAL)); self.popup = Some(v) }
+            Ev::Created(Kind::Ext, id, Ok(v)) => {
+                let Some(w) = self.ext_win.as_mut().filter(|w| w.id == id) else { return };
+                v.go(&w.url);
+                w.view = Some(v);
+                self.size_extension(360.0, 420.0);
+                unsafe { let _ = SetForegroundWindow(self.xpop); }
+                if let Some(v) = self.ext_win.as_ref().and_then(|w| w.view.as_ref()) { v.focus() }
+            }
             Ev::Created(kind, id, Ok(v)) => {
                 let (color, _) = FRAME.get();
                 let active = self.active == id || kind == Kind::Panel;
@@ -972,11 +1049,14 @@ impl App {
                 if active && kind == Kind::Tab && !self.tab(id).is_some_and(|t| t.url.ends_with("/newtab")) { if let Some(v) = self.cur().and_then(|t| t.view.as_ref()) { v.focus() } }
                 self.dirty = true;
             }
+            Ev::NavStart(Kind::Ext, ..) => {}
             Ev::NavStart(kind, id, url) => {
                 if kind == Kind::Tab && id == self.active && self.popup_is("logins") { self.hide_popup() }
                 if let Some(t) = self.slot(kind, id) { t.loading = true; if t.guessed.as_deref().is_some_and(|h| h != omni::host(&url)) { t.guessed = None } }
                 self.dirty = true;
             }
+            Ev::NavDone(Kind::Ext, ..) => self.measure_extension(),
+            Ev::Nav(Kind::Ext, _) | Ev::Title(Kind::Ext, _) | Ev::Audio(Kind::Ext, _) => {}
             Ev::Nav(kind, id) => { self.refresh(kind, id); self.changed() }
             Ev::Title(kind, id) => {
                 self.refresh(kind, id);
@@ -991,7 +1071,7 @@ impl App {
                 if !ok && unreachable {
                     // We guessed https. Some old sites and home devices only speak http.
                     if let (Some(h), true) = (t.guessed.take(), t.url.starts_with("https://")) {
-                        if omni::host(&t.url) == h || t.url.is_empty() { let u = t.url.replacen("https://", "http://", 1); Self::load(t, &u); }
+                        if omni::host(&t.url) == h { let u = t.url.replacen("https://", "http://", 1); t.shared.http_ok.borrow_mut().insert(h); Self::load(t, &u); }
                     }
                 } else if ok {
                     t.guessed = None;
@@ -1018,6 +1098,7 @@ impl App {
                 self.tabs.insert(at, t);
                 self.activate(new);
             }
+            Ev::CloseSelf(Kind::Ext, id) => if self.ext_win.as_ref().is_some_and(|w| w.id == id) { self.close_extension(); unsafe { let _ = SetForegroundWindow(self.hwnd); } },
             Ev::CloseSelf(Kind::Panel, _) => { self.panel = None; self.layout() }
             Ev::CloseSelf(_, id) => self.close(id),
             Ev::PageFull(id, on) => if id == self.active { if on { self.page_full = true; self.fullscreen(true) } else if self.page_full { self.fullscreen(false) } },
@@ -1026,14 +1107,20 @@ impl App {
                 let src = match kind { Kind::Chrome => Src::Chrome, Kind::Popup => Src::Popup, _ => Src::Page(id) };
                 if omni::is_internal(&from) && kind != Kind::Panel { self.command(src, m) } else if matches!(kind, Kind::Tab | Kind::Panel) { self.page_message(kind, id, &from, m) }
             }
-            Ev::Go(kind, id, url) => if let Some(t) = self.slot(kind, id) { Self::load(t, &url) },
+            Ev::Go(kind, id, url, upgraded) => if let Some(t) = self.slot(kind, id) { if upgraded { t.guessed = Some(omni::host(&url)) } Self::load(t, &url) },
             Ev::OpenBehind(id, url) => { self.open(&url, false, Some(id)); }
             Ev::Download(op, path) => self.download(op, path),
             Ev::Slept(id, ok) => { if let Some(t) = self.tab(id) { t.asleep = ok } self.dirty = true }
             Ev::Reply(src, id, v) => self.reply(src, id, v),
             Ev::EngineDied => { self.save_tabs(); sys::spawn_self("--after-crash"); std::process::exit(1) }
-            Ev::PopupLost => if self.pop_state.as_ref().is_some_and(|p| p.activate) { self.hide_popup() },
-            Ev::Moving => self.hide_popup(),
+            Ev::Exts(l) => { self.exts = l; self.dirty = true }
+            Ev::ExtsStale => self.load_exts(),
+            Ev::ExtSize(id, r) => if self.ext_win.as_ref().is_some_and(|w| w.id == id) {
+                if let Ok(v) = serde_json::from_str::<Vec<f64>>(&r) { if let [w, h] = v[..] { self.size_extension(w, h) } }
+            },
+            Ev::PopupLost(h) if h == self.xpop.0 as isize => self.close_extension(),
+            Ev::PopupLost(_) => if self.pop_state.as_ref().is_some_and(|p| p.activate) { self.hide_popup() },
+            Ev::Moving => { self.hide_popup(); self.close_extension() },
             Ev::Layout => { self.layout(); self.dirty = true }
             Ev::Tick => self.tick(),
             Ev::External(u) => { self.open(&u, true, None); unsafe { if IsIconic(self.hwnd).as_bool() { let _ = ShowWindow(self.hwnd, SW_RESTORE); } let _ = SetForegroundWindow(self.hwnd); } }
@@ -1097,7 +1184,10 @@ impl App {
             Bg::Blocker(b) => BLOCKER.with(|x| *x.borrow_mut() = Some(b)),
             Bg::ListsFresh => { with_store(|s| s.put("lists_at", &slipway_core::store::now().to_string())); load_blocker() }
             Bg::Update(r, asked) => {
-                let msg = match r { Ok(Some(u)) => { let m = format!("Version {} is ready", u.0); self.update = Some(u); m } Ok(None) => "You have the latest version".into(), Err(e) if e.contains("404") => "No updates published yet".into(), Err(_) => "Couldn't check right now".into() };
+                let msg = match r { Ok(Some(u)) => { let m = format!("Version {} is ready", u.0); self.update = Some(u); m } Ok(None) => "You have the latest version".into(), Err(e) if e.contains("404") => "No updates published yet".into(), Err(_) => "Couldn't reach GitHub just now. Try again in a bit.".into() };
+                self.checking = false;
+                self.update_msg = msg.clone();
+                if self.popup_is("update") { let d = self.update_state(); self.tell(Src::Popup, &json!({"t": "popup", "kind": "update", "data": d, "focus": true})) }
                 if let Some((src, id)) = asked { self.reply(src, id, json!({"msg": msg})) }
                 self.dirty = true;
             }
@@ -1144,8 +1234,8 @@ fn import_brave(p: &Path, what: &[String]) -> Vec<String> {
     out
 }
 fn load_blocker() {
-    let custom = CFG.with(|c| c.borrow()["customRules"].as_str().unwrap_or("").to_string());
-    std::thread::spawn(move || post_bg(Bg::Blocker(Box::new(Blocker::load(&net::lists_dir(), &sys::app_dir().join("lists"), &custom)))));
+    let (custom, banners) = CFG.with(|c| { let c = c.borrow(); (c["customRules"].as_str().unwrap_or("").to_string(), c["hideBanners"] == true) });
+    std::thread::spawn(move || post_bg(Bg::Blocker(Box::new(Blocker::load(&net::lists_dir(), &sys::app_dir().join("lists"), &custom, banners)))));
 }
 
 fn pump() {
@@ -1266,9 +1356,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => { push(Ev::PopupLost); LRESULT(0) }
+        WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => { push(Ev::PopupLost(hwnd.0 as isize)); LRESULT(0) }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_CLOSE => { push(Ev::PopupLost); LRESULT(0) }
+        WM_CLOSE => { push(Ev::PopupLost(hwnd.0 as isize)); LRESULT(0) }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -1313,6 +1403,7 @@ pub fn run() {
         let session: Vec<Value> = store.get("session").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         STORE.with(|s| *s.borrow_mut() = Some(store));
         load_blocker();
+        BOUNCE.with(|b| *b.borrow_mut() = Debounce::load(&sys::app_dir().join("lists").join("debounce.json")));
 
         let inst: HINSTANCE = GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
         let ic = LoadIconW(Some(inst), PCWSTR(1 as _)).unwrap_or_default();
@@ -1323,6 +1414,7 @@ pub fn run() {
         RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(pop_proc), lpszClassName: w!("SlipwayPopup"), style: CS_DROPSHADOW, ..wc });
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), cls, w!("Slipway"), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1360, 860, None, None, Some(inst), None).unwrap_or_else(|e| fail(&format!("Slipway couldn't open a window.\n\n{e}")));
         let pop = CreateWindowExW(WS_EX_TOOLWINDOW, w!("SlipwayPopup"), w!(""), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None).unwrap_or_else(|e| fail(&format!("Slipway couldn't open a window.\n\n{e}")));
+        let xpop = CreateWindowExW(WS_EX_TOOLWINDOW, w!("SlipwayPopup"), w!(""), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, Some(hwnd), None, Some(inst), None).unwrap_or_else(|e| fail(&format!("Slipway couldn't open a window.\n\n{e}")));
         MAIN.store(hwnd.0 as isize, Ordering::Relaxed);
         let mut show = SW_SHOWNORMAL;
         if let Some(p) = place.filter(|_| primary) {
@@ -1338,12 +1430,14 @@ pub fn run() {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         style_window(hwnd);
         style_window(pop);
+        style_window(xpop);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
         let _ = ShowWindow(hwnd, show);
 
         let mut app = App {
             hwnd, pop, private, primary, chrome: None, popup: None, popup_ready: false, pop_state: None, pop_closed: (String::new(), Instant::now()), panel: None, tabs: vec![], active: 0, next: 0, closed: vec![],
-            dirty: false, save_session: false, ticks: 0, gaming: false, game_manual: false, last_ram: 0, offer: None, unlocked: None, waiting: None, copied: None, csv: None, update: None, downloads: vec![], placement: None, page_full: false, chrome_ready: false,
+            dirty: false, save_session: false, ticks: 0, gaming: false, game_manual: false, last_ram: 0, offer: None, unlocked: None, waiting: None, copied: None, csv: None, update: None, checking: false, update_msg: String::new(), downloads: vec![], placement: None, page_full: false, chrome_ready: false,
+            xpop, exts: vec![], ext_win: None, ext_closed: (String::new(), Instant::now()),
             test: args.iter().any(|a| a == "--selftest").then(Vec::new),
         };
         if primary && app.on("restore") {
@@ -1363,10 +1457,24 @@ pub fn run() {
         if !app.tabs.iter().any(|t| t.id == app.active) { app.active = app.tabs[0].id }
         APP.with(|a| *a.borrow_mut() = Some(app));
 
+        // The engine reads this once, as it starts.
+        if primary {
+            let dir = sys::data_dir().join("engine").join("EBWebView").join("Default");
+            let (f, tmp) = (dir.join("Preferences"), dir.join("Preferences.slipway"));
+            let _ = std::fs::create_dir_all(&dir);
+            let now = std::fs::read_to_string(&f);
+            let missing = now.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            if missing || now.is_ok() {
+                if let Some(new) = omni::cookie_prefs(now.ok().as_deref(), CFG.with(|c| c.borrow()["blockCookies"] == true)) {
+                    if std::fs::write(&tmp, new).and_then(|_| std::fs::rename(&tmp, &f)).is_err() { sys::log("couldn't update the cookie setting") }
+                }
+            }
+        }
+
         // The engine is part of Windows 11 and updates itself.
         let opts = CoreWebView2EnvironmentOptions::default();
         opts.set_are_browser_extensions_enabled(true);
-        opts.set_additional_browser_arguments("--force-webrtc-ip-handling-policy=default_public_interface_only".into());
+        opts.set_additional_browser_arguments("--force-webrtc-ip-handling-policy=default_public_interface_only --enable-features=SplitCacheByNetworkIsolationKey,PartitionConnectionsByNetworkIsolationKey,ThirdPartyStoragePartitioning".into());
         let opts: ICoreWebView2EnvironmentOptions = opts.into();
         let folder = HSTRING::from(sys::data_dir().join("engine").as_os_str());
         let made = CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &opts, &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |r, env| {

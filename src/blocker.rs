@@ -17,7 +17,12 @@ pub const LISTS: &[(&str, &str, bool)] = &[
     ("ubo-badware.txt", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/badware.min.txt", true),
     ("ubo-quickfixes.txt", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/quick-fixes.min.txt", true),
     ("ubo-unbreak.txt", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/unbreak.min.txt", true),
+    ("brave-unbreak.txt", "https://raw.githubusercontent.com/brave/adblock-lists/master/brave-unbreak.txt", false),
+    ("easylist-cookies.txt", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/thirdparties/easylist-cookies.txt", false),
+    ("ubo-cookies.txt", "https://raw.githubusercontent.com/uBlockOrigin/uAssetsCDN/main/filters/annoyances-cookies.txt", true),
 ];
+/// Only loaded while "hide cookie banners" is on.
+pub const BANNERS: &[&str] = &["easylist-cookies.txt", "ubo-cookies.txt"];
 /// Built by tools/make-resources.mjs and shipped with the app.
 pub const RESOURCES: &str = "resources.json";
 
@@ -32,7 +37,7 @@ pub enum Verdict {
     Replace(String, Vec<u8>),
 }
 
-fn b64(s: &str) -> Vec<u8> {
+pub(crate) fn b64(s: &str) -> Vec<u8> {
     let v = |c: u8| match c {
         b'A'..=b'Z' => c - b'A',
         b'a'..=b'z' => c - b'a' + 26,
@@ -55,10 +60,10 @@ fn b64(s: &str) -> Vec<u8> {
 
 impl Blocker {
     /// `fresh` (downloaded) lists win over `bundled` ones.
-    pub fn load(fresh: &Path, bundled: &Path, custom: &str) -> Blocker {
+    pub fn load(fresh: &Path, bundled: &Path, custom: &str, banners: bool) -> Blocker {
         let read = |name: &str| fs::read_to_string(fresh.join(name)).or_else(|_| fs::read_to_string(bundled.join(name))).unwrap_or_default();
         let mut set = FilterSet::new(false);
-        for (name, _, trusted) in LISTS {
+        for (name, _, trusted) in LISTS.iter().filter(|l| banners || !BANNERS.contains(&l.0)) {
             let permissions = if *trusted { PermissionMask::from_bits(1) } else { PermissionMask::default() };
             set.add_filter_list(read(name), ParseOptions { permissions, ..Default::default() });
         }
@@ -122,7 +127,7 @@ mod tests {
     use super::*;
     fn b() -> Blocker {
         let l = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/lists"));
-        Blocker::load(Path::new("/nonexistent"), l, "||my-custom-rule.example^\n")
+        Blocker::load(Path::new("/nonexistent"), l, "||my-custom-rule.example^\n", true)
     }
     #[test]
     fn blocks_the_right_things() {
@@ -144,6 +149,10 @@ mod tests {
         let yt = b.page_script("https://www.youtube.com/watch?v=abc").unwrap();
         assert!(yt.len() > 2000, "youtube scriptlets missing: {}", yt.len());
         fs::write("/tmp/yt.js", yt).unwrap();
+        // Cookie banners go only when the setting is on.
+        let off = Blocker::load(Path::new("/nonexistent"), Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/lists")), "", false);
+        let banner = |b: &Blocker| b.generic_css("https://news.com/", &["cookie-banner".into(), "cookie-consent".into()], &["onetrust-consent-sdk".into(), "onetrust-banner-sdk".into(), "cookie-banner".into()]).len();
+        assert!(banner(&b) > 0 && banner(&off) == 0, "{} {}", banner(&b), banner(&off));
         let g = b.generic_css("https://news.com/", &["ad-banner".into(), "article".into()], &["div-gpt-ad-1".into()]);
         eprintln!("{g:?}");
     }

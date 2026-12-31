@@ -89,6 +89,25 @@ pub fn is_internal(u: &str) -> bool {
     u.starts_with(INTERNAL)
 }
 
+/// The https version of a plain http address, unless it's something at home that rarely has one.
+pub fn upgrade(u: &str) -> Option<String> {
+    let p = url::Url::parse(u).ok().filter(|p| p.scheme() == "http" && p.port().is_none())?;
+    let url::Host::Domain(h) = p.host()? else { return None };
+    let local = !h.contains('.') || [".localhost", ".local", ".lan", ".test", ".home", ".internal", ".home.arpa"].iter().any(|e| h.ends_with(e));
+    (!local).then(|| u.replacen(&u[..7], "https://", 1))
+}
+
+/// Turns the engine's third-party cookie blocking on or off in its settings file. None if nothing needs changing.
+pub fn cookie_prefs(current: Option<&str>, block: bool) -> Option<String> {
+    let mut v: serde_json::Value = match current { Some(s) => serde_json::from_str(s).ok()?, None => serde_json::json!({}) };
+    let p = v.as_object_mut()?.entry("profile").or_insert_with(|| serde_json::json!({})).as_object_mut()?;
+    let mode = serde_json::json!(block as i32);
+    if p.get("block_third_party_cookies") == Some(&block.into()) && p.get("cookie_controls_mode") == Some(&mode) { return None }
+    p.insert("block_third_party_cookies".into(), block.into());
+    p.insert("cookie_controls_mode".into(), mode);
+    Some(v.to_string())
+}
+
 /// What the address bar shows.
 pub fn display(u: &str) -> String {
     if let Some(p) = u.strip_prefix(INTERNAL) {
@@ -155,6 +174,19 @@ mod tests {
             assert!(r(s).starts_with("https://duckduckgo.com/?q="), "{s} -> {}", r(s));
         }
         assert_eq!(r("a&b c"), "https://duckduckgo.com/?q=a%26b+c");
+    }
+    #[test]
+    fn cookies() {
+        let a = cookie_prefs(None, true).unwrap();
+        assert!(cookie_prefs(Some(&a), true).is_none());
+        let b: serde_json::Value = serde_json::from_str(&cookie_prefs(Some(r#"{"x":[1],"profile":{"name":"n","block_third_party_cookies":true}}"#), false).unwrap()).unwrap();
+        assert_eq!(b, serde_json::json!({"x":[1],"profile":{"name":"n","block_third_party_cookies":false,"cookie_controls_mode":0}}));
+        assert!(cookie_prefs(Some("broken"), true).is_none(), "never overwrite a file we can't read");
+    }
+    #[test]
+    fn https() {
+        assert_eq!(upgrade("http://a.com/x?y=http://b").unwrap(), "https://a.com/x?y=http://b");
+        for u in ["https://a.com/", "http://192.168.0.1/", "http://router/", "http://nas.local/", "http://a.com:8080/", "ftp://a.com/"] { assert!(upgrade(u).is_none(), "{u}") }
     }
     #[test]
     fn external() {

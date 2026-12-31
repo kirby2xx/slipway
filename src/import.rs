@@ -171,6 +171,27 @@ fn localized(dir: &Path, m: &Value, name: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
+/// What clicking the extension should open: its popup, or failing that its options. True means it's a popup.
+pub fn extension_page(m: &Value) -> Option<(String, bool)> {
+    let get = |v: &Value| v.as_str().map(|p| p.trim_start_matches('/').to_string()).filter(|p| !p.is_empty());
+    get(&m["action"]["default_popup"]).map(|p| (p, true))
+        .or_else(|| get(&m["options_ui"]["page"]).or_else(|| get(&m["options_page"])).map(|p| (p, false)))
+}
+
+/// The extension's icon, closest to 32px. Never reads outside the extension's own folder.
+pub fn extension_icon(dir: &Path) -> Option<Vec<u8>> {
+    let m: Value = serde_json::from_str(fs::read_to_string(dir.join("manifest.json")).ok()?.trim_start_matches('\u{feff}')).ok()?;
+    let best = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Object(o) => o.iter().filter_map(|(k, v)| Some((k.parse::<i64>().ok()?, v.as_str()?))).min_by_key(|(k, _)| if *k >= 32 { k - 32 } else { 1000 - k }).map(|x| x.1.to_string()),
+        _ => None,
+    };
+    let rel = best(&m["icons"]).or_else(|| best(&m["action"]["default_icon"]))?;
+    let (root, f) = (dir.canonicalize().ok()?, dir.join(rel.trim_start_matches('/')).canonicalize().ok()?);
+    if !f.starts_with(&root) || fs::metadata(&f).ok()?.len() > 1_000_000 { return None }
+    fs::read(f).ok()
+}
+
 /// Copies an extension without the store signature folder, which can't be loaded from disk.
 pub fn copy_extension(from: &Path, to: &Path) -> io::Result<()> {
     let _ = fs::remove_dir_all(to);
@@ -214,6 +235,19 @@ mod tests {
         assert_eq!(s.creds_for("http://b.com:8080/")[0].origin, "http://b.com:8080");
         assert_eq!(passwords(&s, csv.as_bytes(), &seal).unwrap().updated, 2);
         assert!(passwords(&s, b"foo,bar\n1,2\n", &seal).is_err());
+    }
+    #[test]
+    fn extension_buttons() {
+        assert_eq!(extension_page(&json!({"action":{"default_popup":"/ui/p.html"},"options_page":"o.html"})), Some(("ui/p.html".into(), true)));
+        assert_eq!(extension_page(&json!({"options_ui":{"page":"o.html"}})), Some(("o.html".into(), false)));
+        assert_eq!(extension_page(&json!({"action":{}})), None);
+        let d = tmp("ext").join("x");
+        fs::create_dir_all(&d).unwrap();
+        for (n, b) in [("16.png", "a"), ("48.png", "b"), ("128.png", "c"), ("../secret.png", "s")] { fs::write(d.join(n), b).unwrap() }
+        let icon = |m: &str| { fs::write(d.join("manifest.json"), m).unwrap(); extension_icon(&d) };
+        assert_eq!(icon(r#"{"icons":{"16":"16.png","48":"/48.png","128":"128.png"}}"#).unwrap(), b"b");
+        assert_eq!(icon(r#"{"action":{"default_icon":"16.png"}}"#).unwrap(), b"a");
+        assert!(icon(r#"{"icons":{"48":"../secret.png"}}"#).is_none());
     }
     #[test]
     fn brave_profile() {

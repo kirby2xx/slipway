@@ -877,11 +877,12 @@ dependencies = [
 
 [[package]]
 name = "slipway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adblock",
  "csv",
  "psl",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -13,8 +13,20 @@ const key = btn('key', 'Saved logins for this site', () => popup('logins', key, 
 const star = btn('star', 'Bookmark this page (Ctrl+D)', () => popup('bookmark', star, {}, true), 'star');
 const pip = btn('pip', 'Pop out video (Alt+P)', () => send('pip'), '');
 const omni = h('div', { id: 'omni' }, shield, input, key, pip, star);
-const side = btn('panel', 'Side panel', () => popup('panels', side, {}, true)), dl = btn('dl', 'Downloads (Ctrl+J)', () => send('downloads.show')), perf = btn('game', 'Gaming and memory', () => popup('perf', perf, {}, true)), menu = btn('menu', 'Menu', () => popup('menu', menu, {}, true));
-$('#bar').append(back, fwd, reload, omni, side, perf, dl, menu);
+const extBox = h('div', { id: 'exts' }), puzzle = btn('puzzle', 'Extensions', () => { const r = puzzle.getBoundingClientRect(); popup('exts', puzzle, { x: r.right, y: r.bottom + 5 }, true); });
+function extEl(x) {
+  const el = h('button', { class: 'b', title: x.name, 'aria-label': x.name, onclick: () => { const r = el.getBoundingClientRect(); send('ext.open', { ext: x.id, x: r.right, y: r.bottom + 5 }); } }, extIcon(x.id, 18));
+  el.oncontextmenu = () => { const r = puzzle.getBoundingClientRect(); popup('exts', puzzle, { x: r.right, y: r.bottom + 5 }, true); };
+  return el;
+}
+let extSig = '';
+function drawExts() {
+  const all = (st.exts ?? []).filter(x => x.enabled), l = all.filter(x => x.popup && !(S.extHidden ?? []).includes(x.id)).slice(0, 8), sig = JSON.stringify(l);
+  puzzle.style.display = (st.exts ?? []).length ? '' : 'none';
+  if (sig !== extSig) { extSig = sig; extBox.replaceChildren(...l.map(extEl)); }
+}
+const side = btn('panel', 'Side panel', () => popup('panels', side, {}, true)), dl = btn('dl', 'Downloads (Ctrl+J)', () => send('downloads.show')), perf = btn('game', 'Gaming and memory', () => popup('perf', perf, {}, true)), upd = btn('up', 'Update Slipway', () => popup('update', upd, {}, true)), menu = btn('menu', 'Menu', () => popup('menu', menu, {}, true));
+$('#bar').append(back, fwd, reload, omni, extBox, puzzle, side, perf, dl, upd, menu);
 $('#new').append(icon('plus')); $('#new').onclick = () => send('tab.new');
 const maxB = h('button', { title: 'Maximise', 'aria-label': 'Maximise', onclick: () => send('win.max') });
 $('#caps').append(h('button', { title: 'Minimise', 'aria-label': 'Minimise', onclick: () => send('win.min') }, icon('min')), maxB, h('button', { title: 'Close', 'aria-label': 'Close', onclick: () => send('win.close') }, icon('stop')));
@@ -108,11 +120,12 @@ function render() {
   $('#chips').replaceChildren(...[st.private && h('div', { class: 'chip' }, icon('incog'), 'Private'), st.gaming && h('div', { class: 'chip', title: 'Background tabs are paused while you play' }, icon('game'), 'Game mode'),
     st.update && h('button', { class: 'chip hot', title: 'Closes Slipway, updates it and opens it again', ...click(() => send('update.install')) }, `Update to ${st.update}`)].filter(Boolean));
   document.documentElement.classList.toggle('private', !!st.private);
-  showUrl();
+  upd.classList.toggle('ready', !!st.update); upd.title = st.update ? `Version ${st.update} is ready to install` : 'Update Slipway';
+  drawExts(); showUrl();
 }
 function fit() { const els = [...$('#tabs').children]; els.forEach(e => e.classList.toggle('tiny', e.offsetWidth < 64)); }
 addEventListener('resize', fit);
 on.state = m => { st = { ...st, ...m }; render(); };
 on.marks = m => { $('#marks').replaceChildren(...m.marks.map(markEl)); };
-on.settings = m => { const t = THEMES[m.settings.theme] ?? THEMES.dusk; document.documentElement.classList.toggle('marks', m.settings.bookmarksBar); send('frame', { color: st.private ? '#241a33' : t.frame, dark: t.dark }); };
+on.settings = m => { drawExts(); const t = THEMES[m.settings.theme] ?? THEMES.dusk; document.documentElement.classList.toggle('marks', m.settings.bookmarksBar); send('frame', { color: st.private ? '#241a33' : t.frame, dark: t.dark }); };
 send('ready');

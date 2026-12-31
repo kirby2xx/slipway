@@ -6,7 +6,10 @@ A clean browser for Windows. Chromium engine, Brave's open-source ad blocking, n
 Run `Slipway-Setup.exe` from the latest release. It isn't code-signed, so SmartScreen may show a warning.
 
 ## Features
-- Ads and trackers blocked out of the box, YouTube included, plus your own rules
+- Ads, trackers and cookie banners blocked out of the box, YouTube ads included, plus your own rules
+- Third-party cookies blocked, https first, tracking redirects skipped, tracking tags removed, GPC sent
+- Fingerprint protection: canvas, WebGL, audio and hardware readings change per site and per start
+- Extension buttons in the toolbar
 - Import from Brave: bookmarks, history, extensions, and passwords from Brave's export file
 - Saved logins encrypted to your Windows account, with Windows Hello before one is shown
 - Game mode, sleeping tabs and a memory limit
@@ -17,10 +20,11 @@ Run `Slipway-Setup.exe` from the latest release. It isn't code-signed, so SmartS
 The web engine is WebView2, which Windows keeps updated by itself. Slipway's own updates come from this repository's releases and are checked against GitHub's published SHA-256 before installing.
 
 ## Known limits
-- Extensions have no toolbar buttons and don't update themselves
+- Extensions don't update themselves, and some can't tell which tab you're on
 - Saved cards and signed-in sessions can't be imported
 - No sync between devices
-- Less fingerprinting protection than Brave
+- Fingerprint protection covers fewer readings than Brave's, and not background workers
+- Turning shields off for one site doesn't bring back third-party cookies there; that's one setting for all sites
 
 ## Build
 Linux: `./build.sh`, then `./package.sh`. Windows: `cargo build --release`. Tests: `cargo test --lib`.

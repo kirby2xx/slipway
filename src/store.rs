@@ -18,8 +18,9 @@ pub fn defaults() -> Value {
     json!({
         "theme": "dusk", "accent": "", "radius": 10, "density": "cozy", "bookmarksBar": true, "wallpaper": "",
         "clock": true, "engine": "duckduckgo", "restore": true, "shields": true, "stripTracking": true, "gpc": true,
+        "blockCookies": true, "fingerprint": true, "hideBanners": true, "httpsUpgrade": true, "debounce": true,
         "customRules": "", "sleepMins": 20, "ramCapMb": 0, "gameMode": true, "autoPip": false,
-        "savePasswords": true, "vaultLock": true, "welcomed": false,
+        "savePasswords": true, "vaultLock": true, "welcomed": false, "extHidden": [],
         "panels": [
             {"name": "Discord", "url": "https://discord.com/app"},
             {"name": "Twitch", "url": "https://m.twitch.tv"},
