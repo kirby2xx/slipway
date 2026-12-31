@@ -13,7 +13,10 @@ fn main() {
         let tool = if cfg!(windows) { "windres" } else { "x86_64-w64-mingw32-windres" };
         Command::new(tool).args([&format!("{out}/app.rc"), "-O", "coff", "-o", &res]).status()
     } else {
-        Command::new("rc.exe").args(["/nologo", "/fo", &res, &format!("{out}/app.rc")]).status()
+        // Not on PATH unless a developer prompt is open, so look in the Windows SDK.
+        let mut found: Vec<_> = fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin").into_iter().flatten().flatten().map(|d| d.path().join(r"x64\rc.exe")).filter(|p| p.exists()).collect();
+        found.sort();
+        Command::new(found.pop().unwrap_or_else(|| "rc.exe".into())).args(["/nologo", "/fo", &res, &format!("{out}/app.rc")]).status()
     };
     assert!(ok.is_ok_and(|s| s.success()), "couldn't compile the icon resource");
     println!("cargo:rustc-link-arg-bins={res}");
