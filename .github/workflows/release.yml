@@ -1,0 +1,28 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --lib
+      - run: cargo build --release --bin slipway
+      - run: choco install nsis -y --no-progress && echo "C:\Program Files (x86)\NSIS" >> "$GITHUB_PATH"
+      - run: ./package.sh target/release/slipway.exe
+      - name: Self-test with the real engine
+        run: |
+          export SLIPWAY_DATA="$(cygpath -w "$RUNNER_TEMP")\\slipway-test"
+          ./dist/app/Slipway.exe --selftest; code=$?
+          cat "$RUNNER_TEMP/slipway-test/slipway.log"; exit $code
+      - uses: actions/upload-artifact@v4
+        with: { name: Slipway-Setup, path: dist/Slipway-Setup.exe }
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release create "$GITHUB_REF_NAME" dist/Slipway-Setup.exe --title "Slipway $GITHUB_REF_NAME" --generate-notes
+        env: { GH_TOKEN: '${{ github.token }}' }
